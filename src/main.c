@@ -1,6 +1,7 @@
-#include <errno.h>
+#include <stdlib.h>
 #define _XOPEN_SOURCE 700
 
+#include <errno.h>
 #include <locale.h>
 #include <ncurses.h>
 #include <ncursesw/ncurses.h>
@@ -126,8 +127,15 @@ int main(int argc, const char *const argv[]) {
 
   keypad(stdscr, TRUE);
   nodelay(stdscr, TRUE);
-  mousemask(BUTTON1_CLICKED | BUTTON1_PRESSED, NULL);
+  mmask_t old_mask;
+  mousemask(BUTTON1_CLICKED | BUTTON1_PRESSED | BUTTON1_RELEASED |
+                REPORT_MOUSE_POSITION,
+            &old_mask);
   mouseinterval(0);
+
+  printf("\033[?1003h");
+  fflush(stdout);
+
   set_escdelay(25);
 
   init_color_system();
@@ -140,12 +148,17 @@ int main(int argc, const char *const argv[]) {
   int max_x, max_y;
   getmaxyx(stdscr, max_y, max_x);
 
-  TermWindow *active = create_window(0, 0, max_x / 2, max_y);
-  create_window(max_x / 4, 2, max_x / 2, max_y - 4);
+  TermWindow *active = NULL;
   window_focus(active);
 
+  window_compose(active);
+  doupdate();
   int active_pane = 0;
   bool running = true;
+  TermWindow *dragging_win = NULL;
+  TermWindow *resizing_win = NULL;
+  int dragox = 0; // drag Offset X
+  int dragoy = 0; // drag Offset Y
   while (running) {
     if (got_sigwinch) {
       got_sigwinch = 0;
@@ -183,14 +196,48 @@ int main(int argc, const char *const argv[]) {
             int cur_max_x, cur_max_y;
             getmaxyx(stdscr, cur_max_y, cur_max_x);
 
-            if ((event.bstate & (BUTTON1_CLICKED | BUTTON1_PRESSED)) &&
-                event.y == cur_max_y - 1) {
-              TermWindow *clicked = taskbar_hit_test(event.x);
-              if (clicked) {
-                active = clicked;
-                window_focus(clicked);
-                need_redraw = true;
+            if (!dragging_win && !resizing_win &&
+                (event.bstate & BUTTON1_PRESSED)) {
+              if (event.y == cur_max_y - 1) {
+                TermWindow *clicked = taskbar_hit_test(event.x);
+                if (clicked) {
+                  active = clicked;
+                  window_focus(clicked);
+                  need_redraw = true;
+                }
+              } else {
+                TermWindow *clicked = window_hit_test(event.x, event.y);
+                if (clicked) {
+                  active = clicked;
+                  window_focus(active);
+                  need_redraw = true;
+
+                  int wx, wy, ww, wh;
+                  getbegyx(clicked->frame, wy, wx);
+                  getmaxyx(clicked->frame, wh, ww);
+
+                  if (event.y == wy + wh - 1 && event.x >= wx + ww - 2) {
+                    resizing_win = clicked;
+                  } else if (event.y == wy) {
+                    dragging_win = clicked;
+                    dragox = event.x - wx;
+                    dragoy = event.y - wy; // 0 by default
+                  }
+                }
               }
+            }
+            if (event.bstate & (BUTTON1_RELEASED | BUTTON1_CLICKED)) {
+              dragging_win = NULL;
+              resizing_win = NULL;
+            } else if (dragging_win && (event.bstate & REPORT_MOUSE_POSITION)) {
+              window_move(dragging_win, event.x - dragox, event.y - dragoy);
+              need_redraw = true;
+            } else if (resizing_win && (event.bstate & REPORT_MOUSE_POSITION)) {
+              int wx, wy;
+              getbegyx(resizing_win->frame, wy, wx);
+              int nw = (event.x - wx) + 1;
+              int nh = (event.y - wy) + 1;
+              window_resize(resizing_win, nw, nh);
             }
           }
         } else if (ch == 17) { /* Ctrl+Q */
@@ -245,6 +292,8 @@ int main(int argc, const char *const argv[]) {
       }
       if (should_close) {
         destroy_window(w, &active);
+        if (dragging_win == w)
+          dragging_win = NULL;
         need_redraw = true;
       }
       w = next_w;
@@ -259,6 +308,10 @@ int main(int argc, const char *const argv[]) {
     }
   }
   destroy_windows();
+
+  printf("\033[?1003l");
+  fflush(stdout);
+
   endwin();
   return 0;
 }

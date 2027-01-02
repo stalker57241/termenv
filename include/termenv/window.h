@@ -27,9 +27,13 @@ void destroy_windows(void);
 
 void taskbar_render(TermWindow *active);
 TermWindow *taskbar_hit_test(int click_x);
+TermWindow *window_hit_test(int cx, int cy);
 
 void window_render(TermWindow *window);
 void window_compose(TermWindow *active);
 void window_focus(TermWindow *window);
+
+void window_move(TermWindow *window, int nx, int ny);
+void window_resize(TermWindow *window, int nw, int nh);
 
 #endif /* ifndef TE_WINDOW_H */

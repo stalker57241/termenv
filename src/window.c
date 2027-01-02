@@ -1,12 +1,17 @@
-#include <stdio.h>
-#include <time.h>
+#include <asm-generic/ioctls.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #define _XOPEN_SOURCE_EXTENDED 1
 #include <fcntl.h>
+#include <limits.h>
 #include <ncurses.h>
 #include <ncursesw/ncurses.h>
 #include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <vterm.h>
 #include <wchar.h>
@@ -23,9 +28,9 @@ void vterm_output_cb(const char *s, size_t len, void *user) {
   TermWindow *w = (TermWindow *)user;
   write(w->master_fd, s, len);
 }
-static int find_free_index(int max_id) {
+static int find_free_index(void) {
   int id = 1;
-  while (id < max_id) {
+  while (true) {
     bool in_use = false;
     for (TermWindow *w = windows; w != NULL; w = w->next) {
       if (w->index == id) {
@@ -40,7 +45,6 @@ static int find_free_index(int max_id) {
   return -1;
 }
 TermWindow *create_window(int x, int y, int w, int h) {
-  static int max_index = 1;
   TermWindow *window = calloc(1, sizeof(TermWindow));
   window->rows = h - 2;
   window->columns = w - 2;
@@ -59,7 +63,7 @@ TermWindow *create_window(int x, int y, int w, int h) {
   windows = window;
   windowcount++;
 
-  window->index = find_free_index(max_index++);
+  window->index = find_free_index();
 
   return window;
 }
@@ -112,6 +116,103 @@ void destroy_windows(void) {
   }
 }
 
+void window_get_title(TermWindow *w, char *buffer, size_t size) {
+  if (!w || w->master_fd < 0) {
+    snprintf(buffer, size, "term");
+    return;
+  }
+  pid_t fg_pid = tcgetpgrp(w->master_fd);
+  if (fg_pid <= 0) {
+    fg_pid = w->pid;
+  }
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/comm", fg_pid);
+
+  FILE *f = fopen(path, "r");
+  if (f) {
+    if (fgets(buffer, size, f)) {
+      buffer[strcspn(buffer, "\r\n")] = '\0';
+      fclose(f);
+      return;
+    }
+    fclose(f);
+  }
+  snprintf(buffer, size, "term");
+}
+
+void window_move(TermWindow *window, int nx, int ny) {
+  if (!window)
+    return;
+  int mx, my;
+  getmaxyx(stdscr, my, mx);
+
+  int ww, wh;
+  getmaxyx(window->frame, wh, ww);
+
+  if (nx < 0)
+    nx = 0;
+  if (ny < 0)
+    ny = 0;
+  if (nx + ww > mx)
+    nx = mx - ww;
+  if (ny + wh > my - 1)
+    ny = (my - 1) - wh;
+
+  if (nx < 0)
+    nx = 0;
+  if (ny < 0)
+    ny = 0;
+  mvwin(window->frame, ny, nx);
+  mvderwin(window->content, 1, 1);
+
+  window_render(window);
+}
+
+void window_resize(TermWindow *window, int nw, int nh) {
+  if (!window)
+    return;
+
+  int mx, my;
+  getmaxyx(stdscr, my, mx);
+
+  int wx, wy;
+  getbegyx(window->frame, wy, wx);
+
+  if (nw < 4)
+    nw = 4;
+  if (nh < 3)
+    nh = 3;
+
+  if (wx + nw > mx)
+    nw = mx + wx;
+  if (wy + nh > my - 1)
+    nh = (my - 1) - wy;
+  int newrows = nh - 2;
+  int newcols = nw - 2;
+  if (newrows == window->rows && newcols == window->columns)
+    return;
+  window->rows = newrows;
+  window->columns = newcols;
+  wresize(window->frame, nh, nw);
+  werase(window->frame);
+  wresize(window->content, newrows, newcols);
+  mvderwin(window->content, 1, 1);
+
+  vterm_set_size(window->vt, newrows, newcols);
+  struct winsize ws = {
+      .ws_row = newrows,
+      .ws_col = newcols,
+
+      .ws_xpixel = 0,
+      .ws_ypixel = 0,
+  };
+  ioctl(window->master_fd, TIOCSWINSZ, &ws);
+  if (window->pid > 0) {
+    kill(window->pid, SIGWINCH);
+  }
+  window_render(window);
+}
+
 void taskbar_render(TermWindow *active) {
   int max_x, max_y;
   getmaxyx(stdscr, max_y, max_x);
@@ -136,8 +237,11 @@ void taskbar_render(TermWindow *active) {
     }
     if (!w)
       continue;
-    char label[32];
-    int len = snprintf(label, sizeof(label), " %d:term ", w->index);
+    char title[32];
+    window_get_title(w, title, sizeof(title));
+
+    char label[48];
+    int len = snprintf(label, sizeof(label), " %d:%.12s ", w->index, title);
 
     if (cur_x + len >= max_x - 8) {
       w->tabx = -1;
@@ -178,6 +282,27 @@ TermWindow *taskbar_hit_test(int click_x) {
   }
   return NULL;
 }
+
+TermWindow *window_hit_test(int click_x, int click_y) {
+  TermWindow *hit = NULL;
+  int max_z = INT_MIN;
+
+  for (TermWindow *w = windows; w != NULL; w = w->next) {
+    int wx, wy, ww, wh;
+    getbegyx(w->frame, wy, wx);
+    getmaxyx(w->frame, wh, ww);
+
+    if (click_x >= wx && click_x < wx + ww && click_y >= wy &&
+        click_y < wy + wh) {
+      if (!hit || w->z_index >= max_z) {
+        hit = w;
+        max_z = hit->z_index;
+      }
+    }
+  }
+  return hit;
+}
+
 void window_render(TermWindow *window) {
   VTermPos pos;
   VTermScreenCell cell;
@@ -281,6 +406,27 @@ void window_compose(TermWindow *active) {
   wnoutrefresh(stdscr);
 
   for (TermWindow *curr = windows; curr; curr = curr->next) {
+    int fw, fh;
+    getmaxyx(curr->frame, fh, fw);
+
+    attr_t borderattr = (curr == active) ? A_BOLD : A_DIM;
+    wattron(curr->frame, borderattr);
+    box(curr->frame, 0, 0);
+
+    char title[32];
+    window_get_title(curr, title, sizeof(title));
+
+    if (fw > 10) {
+      mvwprintw(curr->frame, 0, 2, "[ %d:%.*s ]", curr->index, fw - 8, title);
+    }
+
+    wattroff(curr->frame, borderattr);
+    wchar_t resize_grip = L'\u25E2';
+
+    wattron(curr->frame, A_REVERSE);
+    mvwaddnwstr(curr->frame, fh - 1, fw - 1, &resize_grip, 1);
+    wattroff(curr->frame, A_REVERSE);
+
     touchwin(curr->frame);
     wnoutrefresh(curr->frame);
     wnoutrefresh(curr->content);
